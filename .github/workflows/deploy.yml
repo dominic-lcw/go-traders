@@ -1,0 +1,112 @@
+name: Deploy to Google Cloud Run
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  REGION: us-central1
+  API_SERVICE_NAME: bitcoin-chatbot-api
+  WEB_SERVICE_NAME: bitcoin-chatbot-web
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v4
+        with:
+          go-version: "1.21"
+
+      - name: Test Go API
+        run: |
+          cd api
+          go mod download
+          go test -v ./...
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "18"
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v2
+        with:
+          version: 8
+
+      - name: Test React App
+        run: |
+          cd web
+          pnpm install
+          pnpm lint
+          pnpm build
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v1
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+          service_account_key: ${{ secrets.GCP_SA_KEY }}
+          export_default_credentials: true
+
+      - name: Configure Docker
+        run: gcloud auth configure-docker
+
+      - name: Create OpenAI API key secret
+        run: |
+          echo "${{ secrets.OPENAI_API_KEY }}" | gcloud secrets create openai-api-key --data-file=- || echo "Secret already exists"
+
+      - name: Build and Deploy API
+        run: |
+          cd api
+          gcloud builds submit --tag gcr.io/$PROJECT_ID/$API_SERVICE_NAME
+          gcloud run deploy $API_SERVICE_NAME \
+            --image gcr.io/$PROJECT_ID/$API_SERVICE_NAME \
+            --platform managed \
+            --region $REGION \
+            --allow-unauthenticated \
+            --set-secrets OPENAI_API_KEY=openai-api-key:latest \
+            --memory 512Mi \
+            --cpu 1 \
+            --max-instances 10
+
+      - name: Get API URL
+        id: api-url
+        run: |
+          API_URL=$(gcloud run services describe $API_SERVICE_NAME --platform managed --region $REGION --format 'value(status.url)')
+          echo "url=$API_URL" >> $GITHUB_OUTPUT
+
+      - name: Build and Deploy Web
+        env:
+          VITE_API_URL: ${{ steps.api-url.outputs.url }}
+        run: |
+          cd web
+          echo "VITE_API_URL=$VITE_API_URL" > .env.production
+          gcloud builds submit --tag gcr.io/$PROJECT_ID/$WEB_SERVICE_NAME
+          gcloud run deploy $WEB_SERVICE_NAME \
+            --image gcr.io/$PROJECT_ID/$WEB_SERVICE_NAME \
+            --platform managed \
+            --region $REGION \
+            --allow-unauthenticated \
+            --memory 256Mi \
+            --cpu 1 \
+            --max-instances 10
+
+      - name: Get Web URL
+        run: |
+          WEB_URL=$(gcloud run services describe $WEB_SERVICE_NAME --platform managed --region $REGION --format 'value(status.url)')
+          echo "🎉 Deployment completed!"
+          echo "📱 Web App: $WEB_URL"
+          echo "🔗 API: ${{ steps.api-url.outputs.url }}"
