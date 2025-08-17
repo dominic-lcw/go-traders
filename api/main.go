@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bitcoin-chatbot-api/azopenai"
+	"bitcoin-chatbot-api/internal/handlers"
 	"context"
 	"log"
 	"net/http"
@@ -9,7 +11,7 @@ import (
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
-	"github.com/sashabaranov/go-openai"
+	"github.com/openai/openai-go"
 )
 
 type ChatRequest struct {
@@ -39,7 +41,7 @@ func main() {
 
 	// Configure CORS
 	config := cors.DefaultConfig()
-	config.AllowOrigins = []string{"http://localhost:5173", "https://*.run.app"} // Vite dev + Cloud Run
+	config.AllowOrigins = []string{"http://localhost:5173", "http://localhost:5174", "https://*.run.app"} // Vite dev + Cloud Run
 	config.AllowMethods = []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}
 	config.AllowHeaders = []string{"Origin", "Content-Type", "Accept", "Authorization"}
 	r.Use(cors.New(config))
@@ -60,6 +62,9 @@ func main() {
 		}
 		c.JSON(http.StatusOK, data)
 	})
+
+	// Binance Klines/Candlestick data endpoint
+	r.GET("/api/binance/klines", handlers.BinanceKlines)
 
 	// Chat endpoint
 	r.POST("/api/chat", handleChat)
@@ -85,39 +90,65 @@ func handleChat(c *gin.Context) {
 		return
 	}
 
-	// Get OpenAI API key
-	apiKey := os.Getenv("OPENAI_API_KEY")
-	if apiKey == "" {
+	// Get Azure OpenAI configuration from environment variables
+	endpoint, err := azopenai.GetRequiredEnvVar("AZURE_OPENAI_ENDPOINT")
+	if err != nil {
+		log.Printf("Azure OpenAI endpoint error: %v", err)
 		c.JSON(http.StatusInternalServerError, ChatResponse{
-			Error: "OpenAI API key not configured",
+			Error: "Azure OpenAI endpoint not configured",
 		})
 		return
 	}
 
-	// Initialize OpenAI client
-	client := openai.NewClient(apiKey)
+	// Try to create client with API key first, then fall back to token auth
+	var client *openai.Client
+	apiKey := os.Getenv("AZURE_OPENAI_API_KEY")
+	apiVersion := os.Getenv("AZURE_OPENAI_API_VERSION")
+
+	if apiKey != "" {
+		// Use API key authentication
+		client, err = azopenai.CreateOpenAIClientWithKey(endpoint, apiKey, apiVersion)
+		if err != nil {
+			log.Printf("Failed to create Azure OpenAI client with API key: %v", err)
+			c.JSON(http.StatusInternalServerError, ChatResponse{
+				Error: "Failed to initialize Azure OpenAI client",
+			})
+			return
+		}
+	} else {
+		// Use Azure AD token authentication
+		client, err = azopenai.CreateOpenAIClientWithToken(endpoint, apiVersion)
+		if err != nil {
+			log.Printf("Failed to create Azure OpenAI client with token: %v", err)
+			c.JSON(http.StatusInternalServerError, ChatResponse{
+				Error: "Failed to initialize Azure OpenAI client",
+			})
+			return
+		}
+	}
+
+	// Get deployment name for the model
+	deploymentName := os.Getenv("AZURE_OPENAI_DEPLOYMENT_NAME")
+	if deploymentName == "" {
+		deploymentName = "gpt-35-turbo" // Default deployment name
+	}
 
 	// Create chat completion request
-	resp, err := client.CreateChatCompletion(
-		context.Background(),
-		openai.ChatCompletionRequest{
-			Model: openai.GPT3Dot5Turbo,
-			Messages: []openai.ChatCompletionMessage{
-				{
-					Role:    openai.ChatMessageRoleSystem,
-					Content: `You are a helpful Bitcoin and cryptocurrency expert. You provide accurate, up-to-date information about Bitcoin, blockchain technology, trading, and related topics. Keep responses informative but concise. Always remind users that cryptocurrency investments carry risks and they should do their own research.`,
-				},
-				{
-					Role:    openai.ChatMessageRoleUser,
-					Content: req.Message,
-				},
-			},
-			MaxTokens: 500,
-		},
-	)
+	messages := []openai.ChatCompletionMessageParamUnion{
+		openai.SystemMessage(`You are a helpful Bitcoin and cryptocurrency expert. You provide accurate, up-to-date information about Bitcoin, blockchain technology, trading, and related topics. Keep responses informative but concise. Always remind users that cryptocurrency investments carry risks and they should do their own research.`),
+		openai.UserMessage(req.Message),
+	}
 
+	chatRequest := openai.ChatCompletionNewParams{
+		Messages:  messages,
+		Model:     deploymentName,
+		MaxTokens: openai.Int(500),
+	}
+
+	// Call Azure OpenAI
+	resp, err := client.Chat.Completions.New(context.Background(), chatRequest)
 	if err != nil {
-		log.Printf("OpenAI API error: %v", err)
+		log.Printf("Azure OpenAI API error: %v", err)
 		c.JSON(http.StatusInternalServerError, ChatResponse{
 			Error: "Failed to generate response",
 		})
